@@ -10,8 +10,13 @@ import android.content.ClipDescription
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import com.github.luben.zstd.Zstd
@@ -32,6 +37,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import kotlin.concurrent.thread
@@ -50,6 +56,8 @@ object PairCtl {
  * 常驻前台服务（手机侧全量实现）。
  *  - HyperOS 静默丢弃入站连接 → 手机只做 TCP 客户端主动出站
  *  - 退避 2s 起指数翻倍封顶 60s；用户动作 nudge 立即全速重拨
+ *  - 发现 = 单播探测已配对设备的地址记忆（跨广播域可用）→ UDP 广播（协议 §2）
+ *  - 局域网变化（Wi-Fi 断开/切换）即掐断旧连接、重置退避、立即重发现
  *  - TLS 1.3 双向证书认证，指纹固定（配对窗口内放行未知指纹）
  *  - 看门狗 soTimeout=45s：无对端字节即判死链断开重拨
  *  - 出站队列 ConcurrentLinkedQueue<Job>（引用，不缓存内容）；
@@ -68,6 +76,8 @@ class SyncService : Service() {
         private const val TRANSFER_NOTIFICATION_ID = 2
         const val RECEIVE_DIR = "/storage/emulated/0/Airpipe"
         private const val CAPS = 0b111 // 文本 | 图片 | 文件
+        private const val PROBE_TRIES = 2       // 单播探测轮数，每轮等 PROBE_WAIT_MS
+        private const val PROBE_WAIT_MS = 300
 
         // ---- 进程级共享状态（蹦床/分享/配对页在任意线程投递） ----
         private val queue = ConcurrentLinkedQueue<Job>()
@@ -76,9 +86,7 @@ class SyncService : Service() {
         private val fileResults = HashMap<Int, CompletableFuture<FileResult>>()
         private val resultLock = Any()
 
-        @Volatile private var nudge = false
-        @Volatile private var pcHost: String? = null
-        @Volatile private var pcPort = Proto.TCP_PORT
+        private val nudge = AtomicBoolean()
         @Volatile private var statusText = "启动中…"
         @Volatile private var lastEvent = "收件目录 $RECEIVE_DIR"
         @Volatile private var degradedCopy: String? = null // 写剪贴板失败的待复制文本
@@ -181,7 +189,7 @@ class SyncService : Service() {
         private fun kick(context: Context, hard: Boolean = false) {
             // 总开关关闭时任何入队/nudge 都不拉服务（分享侧有 Toast 显式提示）
             if (!Prefs.syncEnabled(context)) return
-            nudge = true
+            nudge.set(true)
             if (hard) runCatching { currentSocket?.close() }
             runCatching { context.startForegroundService(Intent(context, SyncService::class.java)) }
         }
@@ -355,6 +363,11 @@ class SyncService : Service() {
     @Volatile private var peerName: String? = null
     private val sendLock = Any()
 
+    /** 当前局域网（Wi-Fi/以太网）：发现与连接的 socket 绑定之，不走移动数据（无 internet 的 WLAN 仍可用）。 */
+    @Volatile private var lanNet: Network? = null
+    @Volatile private var networkRevision = 0L
+    private var netWatch: ConnectivityManager.NetworkCallback? = null
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -367,6 +380,7 @@ class SyncService : Service() {
             return
         }
         alive = true
+        watchNetwork()
         thread(name = "airpipe-loop") { clientLoop() }
     }
 
@@ -378,13 +392,16 @@ class SyncService : Service() {
         }
         // Android 13+ 用户可划掉 FGS 通知而服务存活；onStartCommand 每次重挂通知
         startForeground(NOTIFICATION_ID, buildNotif(this))
-        nudge = true
+        nudge.set(true)
         return START_STICKY
     }
 
     override fun onDestroy() {
         alive = false
         runCatching { currentSocket?.close() }
+        netWatch?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) }
+        }
         super.onDestroy()
     }
 
@@ -405,44 +422,73 @@ class SyncService : Service() {
         Store.load(this)
 
         var backoffMs = 0L
+        var lastRevision = networkRevision
+        val failedTargets = mutableSetOf<Pair<String, Int>>()
         while (alive) {
+            val revision = networkRevision
+            if (revision != lastRevision) {
+                backoffMs = 0
+                failedTargets.clear()
+            }
+            lastRevision = revision
+            if (backoffMs > 0) {
+                updateStatus(this, "退避等待中…")
+                val deadline = SystemClock.elapsedRealtime() + backoffMs
+                while (alive && !nudge.get() && revision == networkRevision &&
+                    SystemClock.elapsedRealtime() < deadline
+                ) Thread.sleep(200)
+                if (!alive) break
+                if (revision != networkRevision) continue
+            }
+            if (nudge.getAndSet(false)) {
+                backoffMs = 0
+                Log.i(TAG, "nudge：立即全速重拨")
+            }
+
             val pairReq = synchronized(PairCtl.lock) {
                 if (PairCtl.request) { PairCtl.request = false; true } else false
             }
-            if (Store.load(this).isEmpty() && !pairReq) {
+            val paired = Store.load(this)
+            if (paired.isEmpty() && !pairReq) {
                 updateStatus(this, "未配对")
                 Thread.sleep(500)
                 continue
             }
-            if (backoffMs > 0) {
-                updateStatus(this, "退避等待中…")
-                val deadline = System.nanoTime() + backoffMs * 1_000_000
-                while (alive && !nudge && System.nanoTime() < deadline) Thread.sleep(200)
-                if (nudge) Log.i(TAG, "nudge：立即全速重拨")
-                nudge = false
-            }
-
-            // 目标地址：配对手动 IP > 缓存地址 > UDP 发现
-            var target: String? = if (pairReq) PairCtl.host else pcHost
-            if (target == null) {
-                discoverPc()?.let { pcHost = it.first; pcPort = it.second }
-                target = pcHost
+            val network = lanNet
+            val manualHost = if (pairReq) PairCtl.host else null
+            val prefixes = if (pairReq) null else paired.map { it.fingerprint.take(16) }.toSet()
+            val target = if (manualHost != null) manualHost to Proto.TCP_PORT else {
+                updateStatus(this, "发现中…")
+                prefixes?.let { probeRemembered(network, paired, it, failedTargets) }
+                    ?: discoverPc(network, setOf(InetAddress.getByName("255.255.255.255")),
+                        prefixes, if (pairReq) emptySet() else failedTargets, true, 3, 800)
             }
             if (target == null) {
                 if (pairReq) finishPair(false, "未发现 PC（广播不可达时用手动 IP）")
+                failedTargets.clear()
                 backoffMs = nextBackoff(backoffMs)
                 continue
             }
-            val port = if (pairReq && PairCtl.host != null) Proto.TCP_PORT else pcPort
+            sessionReady = false
             try {
-                connectAndRun(target, port, pairReq)
+                Socket().use { raw ->
+                    currentSocket = raw
+                    if (!alive || revision != networkRevision || (!pairReq && PairCtl.request)) {
+                        throw IOException("连接已取消")
+                    }
+                    network?.bindSocket(raw)
+                    connectAndRun(raw, target.first, target.second, pairReq)
+                }
                 backoffMs = 0
+                failedTargets.clear()
             } catch (e: PairDone) {
-                // 配对连接由对端关闭（成功/失败都已上报），正常退避
+                // 配对结果已上报。
             } catch (e: IOException) {
                 Log.d(TAG, "连接结束(${e.message})")
+                // UDP 可达不等于 TCP 可用；本轮后续发现跳过未能建立会话的地址。
+                if (!pairReq && !sessionReady) failedTargets.add(target)
+                if (sessionReady) failedTargets.clear()
                 if (pairReq) finishPair(false, "连接失败：${e.message}")
-                pcHost = null // 地址可能已失效（DHCP），下轮重新发现
             }
             backoffMs = nextBackoff(backoffMs)
         }
@@ -453,7 +499,7 @@ class SyncService : Service() {
     private fun nextBackoff(cur: Long): Long =
         if (cur < 500) Proto.BACKOFF_MIN else minOf(cur * 2, Proto.BACKOFF_MAX)
 
-    private fun connectAndRun(host: String, port: Int, pairReq: Boolean) {
+    private fun connectAndRun(raw: Socket, host: String, port: Int, pairReq: Boolean) {
         updateStatus(this, "连接中…")
         val trust = Tls.PinTrustManager(this, { allowUnknownPeer }) { fp ->
             peerFingerprint = fp
@@ -461,8 +507,8 @@ class SyncService : Service() {
         allowUnknownPeer = pairReq
         val sslContext: SSLContext = Tls.newClientContext(identity!!, trust)
 
-        val raw = Socket().apply { tcpNoDelay = true }
-        currentSocket = raw
+        raw.tcpNoDelay = true
+        raw.soTimeout = Proto.SILENCE
         raw.connect(InetSocketAddress(host, port), 5_000)
         peerFingerprint = null
         val sock = raw.startHandshakeSsl(sslContext)
@@ -499,9 +545,6 @@ class SyncService : Service() {
                         Store.add(this, pcName, fp, host)
                         event("配对成功：$pcName (${Store.short(fp)})")
                         finishPair(true, "已配对 $pcName")
-                        pcHost = host
-                        pcPort = port
-                        updateSeen(fp, host)
                         accepted = true
                     }
                     Proto.F_HELLO -> {
@@ -543,7 +586,7 @@ class SyncService : Service() {
             out.flush()
         }
         val reader = thread(name = "airpipe-reader") {
-            readLoop(sock, out, host)
+            readLoop(sock, input, out, host)
             // 读流终结 = 连接已死：促 writer 退出去重拨
             runCatching { sock.close() }
             synchronized(resultLock) {
@@ -552,11 +595,11 @@ class SyncService : Service() {
             }
         }
         try {
-            writerLoop(sock, out)
+            writerLoop(sock, out, host)
         } finally {
             clearTransfer()
             runCatching { sock.close() }
-            runCatching { reader.interrupt() }
+            reader.join()
         }
     }
 
@@ -577,44 +620,109 @@ class SyncService : Service() {
         }
     }
 
-    /** UDP 广播发现（协议 §2）：应答源地址即 PC IP，返回 (host, tcpPort)。 */
-    private fun discoverPc(): Pair<String, Int>? = runCatching {
-        updateStatus(this, "发现中…")
-        DatagramSocket().use { ds ->
-            ds.broadcast = true
-            ds.soTimeout = 800
-            val msg = "AIRPIPE_DISCOVER ${Proto.VER}".toByteArray()
-            repeat(3) {
+    private fun probeRemembered(
+        network: Network?, paired: List<Store.Device>, prefixes: Set<String>,
+        failedTargets: Set<Pair<String, Int>>,
+    ): Pair<String, Int>? {
+        val targets = paired.asSequence().flatMap { it.ips.asSequence() }.distinct()
+            .mapNotNull { host ->
                 runCatching {
-                    ds.send(DatagramPacket(msg, msg.size,
-                        InetAddress.getByName("255.255.255.255"), Proto.DISCOVER_PORT))
+                    if (network == null) InetAddress.getByName(host) else network.getByName(host)
+                }.getOrNull()
+            }.toSet()
+        if (targets.isEmpty()) return null
+        return discoverPc(network, targets, prefixes, failedTargets, false, PROBE_TRIES, PROBE_WAIT_MS)
+    }
+
+    private fun discoverPc(
+        network: Network?, targets: Set<InetAddress>, prefixes: Set<String>?,
+        failedTargets: Set<Pair<String, Int>>,
+        broadcast: Boolean, tries: Int, waitMs: Int,
+    ): Pair<String, Int>? = runCatching {
+        DatagramSocket().use { ds ->
+            network?.bindSocket(ds)
+            ds.broadcast = broadcast
+            val msg = "AIRPIPE_DISCOVER ${Proto.VER}".toByteArray()
+            val buf = ByteArray(128)
+            val resp = DatagramPacket(buf, buf.size)
+            repeat(tries) {
+                for (target in targets) {
+                    runCatching { ds.send(DatagramPacket(msg, msg.size, target, Proto.DISCOVER_PORT)) }
                 }
-                try {
-                    val buf = ByteArray(128)
-                    val resp = DatagramPacket(buf, buf.size)
-                    ds.receive(resp)
-                    val parts = String(resp.data, 0, resp.length).trim().split(" ")
-                    if (parts.size == 4 && parts[0] == "AIRPIPE_PC" && parts[1].toInt() == Proto.VER) {
-                        val host = resp.address?.hostAddress ?: return@runCatching null
-                        val port = parts[2].toIntOrNull() ?: Proto.TCP_PORT
-                        Log.i(TAG, "UDP 发现 PC $host:$port fp=${parts[3]}")
-                        return host to port
+                val deadline = SystemClock.elapsedRealtime() + waitMs
+                while (alive) {
+                    val remaining = deadline - SystemClock.elapsedRealtime()
+                    if (remaining <= 0) break
+                    ds.soTimeout = remaining.toInt()
+                    resp.length = buf.size
+                    try {
+                        ds.receive(resp)
+                    } catch (_: SocketTimeoutException) {
+                        break
                     }
-                } catch (_: SocketTimeoutException) {
+                    if (!broadcast && resp.address !in targets) continue
+                    val parts = String(buf, 0, resp.length, Charsets.UTF_8).trim().split(' ')
+                    if (parts.size != 4 || parts[0] != "AIRPIPE_PC" || parts[1].toIntOrNull() != Proto.VER) continue
+                    val port = parts[2].toIntOrNull()?.takeIf { it in 1..65535 } ?: continue
+                    val fp16 = parts[3]
+                    if (fp16.length != 16 || fp16.any { it !in '0'..'9' && it !in 'a'..'f' }) continue
+                    if (prefixes != null && fp16 !in prefixes) continue
+                    val host = resp.address.hostAddress ?: continue
+                    val target = host to port
+                    if (target in failedTargets) continue
+                    Log.i(TAG, "${if (broadcast) "UDP 广播发现" else "单播探测命中"} PC $host:$port fp=$fp16")
+                    return target
                 }
             }
             null
         }
     }.getOrNull()
 
+    /** 跟踪可用的局域网。选中的网络变化时唤醒连接循环。 */
+    private fun watchNetwork() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            private val available = linkedSetOf<Network>()
+
+            override fun onAvailable(network: Network) {
+                available.add(network)
+                networkChanged(available.firstOrNull())
+            }
+
+            override fun onLost(network: Network) {
+                available.remove(network)
+                networkChanged(available.firstOrNull())
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    .build(),
+                cb,
+            )
+        }.onSuccess { netWatch = cb }
+            .onFailure { Log.w(TAG, "网络变化监听注册失败：${it.message}") }
+    }
+
+    private fun networkChanged(network: Network?) {
+        if (!alive || lanNet == network) return
+        val oldSocket = currentSocket
+        lanNet = network
+        networkRevision++
+        Log.i(TAG, "局域网变化，立即重发现")
+        runCatching { oldSocket?.close() }
+    }
+
     // ---------------------------------------------------------------- writer
 
-    private fun writerLoop(sock: SSLSocket, out: DataOutputStream) {
+    private fun writerLoop(sock: SSLSocket, out: DataOutputStream, host: String) {
         // 等 HELLO 对端帧到达（reader 校验 ver 后置位）
         val deadline = System.nanoTime() + 10_000_000_000L
-        while (alive && !sessionReady && System.nanoTime() < deadline) Thread.sleep(50)
+        while (alive && !sock.isClosed && !sessionReady && System.nanoTime() < deadline) Thread.sleep(50)
         if (!sessionReady) throw IOException("peer HELLO timeout")
-        updateStatus(this, "已连接 ${peerName ?: pcHost ?: ""}")
+        updateStatus(this, "已连接 ${peerName ?: host}")
 
         var nextId = 1
         val pending = ArrayDeque<PendingSend>() // 在途：E 已发，F 未回
@@ -880,8 +988,7 @@ class SyncService : Service() {
     /** 当前接收批；readLoop 生命周期内有效（单连接单读循环）。 */
     private var inboundBatch: Batch? = null
 
-    private fun readLoop(sock: SSLSocket, out: DataOutputStream, host: String) {
-        val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
+    private fun readLoop(sock: SSLSocket, input: DataInputStream, out: DataOutputStream, host: String) {
         val transfers = HashMap<Int, Inbound>()
         try {
             while (true) {

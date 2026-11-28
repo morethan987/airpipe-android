@@ -191,7 +191,7 @@ class PairActivity : Activity() {
 
         // 配对区
         root.addView(gap()); root.addView(title("配对"))
-        root.addView(body("PC 侧先执行 ap pair（显示 6 位码），再在此输入："))
+        root.addView(body("PC 侧先执行 ap pair（显示 6 位码与本机地址），再在此输入："))
         codeInput = EditText(this).apply {
             hint = "6 位配对码"; inputType = InputType.TYPE_CLASS_NUMBER
             layoutParams = LinearLayout.LayoutParams(
@@ -204,7 +204,7 @@ class PairActivity : Activity() {
         }
         root.addView(pairButton)
         ipInput = EditText(this).apply {
-            hint = "高级：手动填 PC IP（广播不可达时用，如 192.168.0.23）"
+            hint = "高级：PC IP（手机与 PC 不在同一网段时填，如 192.168.1.50；连上后会被记住）"
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
@@ -272,7 +272,7 @@ class PairActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             row.addView(TextView(this).apply {
-                text = "${d.name}  ·  ${Store.short(d.fingerprint)}"
+                text = "${d.name}  ·  ${Store.short(d.fingerprint)}\n${d.ips.joinToString("、").ifBlank { "地址未知" }}"
                 textSize = 13f
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })

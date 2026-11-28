@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- TCP/UDP 连 PC -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 监听 Wi-Fi/以太网变化：网络一变即重发现，socket 绑定局域网 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- PC→手机 文件写入 /storage/emulated/0/Airpipe -->
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"

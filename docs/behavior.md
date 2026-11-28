@@ -38,7 +38,8 @@
 ## 连接管理（SyncService 核心）
 
 - 状态机：`未配对 → 发现中 → 连接中 → 在线 → (断线) → 退避等待 → 发现中 …`
-- 发现：UDP 广播（协议 §2），健康连接时不广播；失败清缓存地址重发现（容忍 DHCP）。
+- 发现（协议 §2）：先单播探测已配对设备记住的地址，未命中再广播。普通重连只尝试 `fp16` 匹配的应答，身份仍由完整 TLS 证书指纹确认。配对时可填写 PC IP，留空则直接广播。
+- 网络变化：`registerNetworkCallback` 监听 Wi-Fi/以太网，当前局域网变化时关闭旧连接并重置退避。检测到局域网时，发现与连接的 socket 通过 `Network.bindSocket` 绑定该网络。
 - TLS：`javax.net.ssl.SSLContext`，KeyManager 挂本机身份证书（`files/identity.p12`），TrustManager 做指纹固定——对端证书指纹在已配对库中才放行；配对流程中才接受未知指纹。
 - 退避：2s 起指数翻倍封顶 60s；用户动作（分享 / 点通知 / 配对提交 / 打开 App）nudge 立即全速重拨。
 - 看门狗：`soTimeout = 45s`，读超时即判死链断开重拨；同时应答 PC 每 15s 心跳。双向探活缺一不可（半开连接无 FIN/RST，探针实测）。
@@ -121,6 +122,7 @@ POST_NOTIFICATIONS            <!-- 13+ 运行时；HyperOS 需手动设置开启
 FOREGROUND_SERVICE
 FOREGROUND_SERVICE_DATA_SYNC  <!-- Android 14 强制类型声明 -->
 INTERNET
+ACCESS_NETWORK_STATE          <!-- 监听 Wi-Fi/以太网变化 -->
 MANAGE_EXTERNAL_STORAGE      <!-- 写 /storage/emulated/0/Airpipe -->
 RECEIVE_BOOT_COMPLETED
 ```
@@ -129,7 +131,8 @@ RECEIVE_BOOT_COMPLETED
 
 ## 已知限制
 
-- 校园网级大平面网链路层限杀互访流量 → 不可用也不解决（换热点即好）；广播不可达时用配对页手动 IP。
+- 校园网级大平面网链路层限杀互访流量 → 不可用也不解决（换热点即好）。
+- PC 与手机不在同一广播域（PC 插光猫、手机连下级 Wi-Fi 路由器）：广播不可达。PC 换到手机没见过的网段时需 `ap pair`（打印本机地址）后在配对页「高级」填一次该地址，之后手机记住它自动重连；全新地址的跨网段自动发现不做。
 - 剪贴板「copy to clipboard 文件 URI」依赖文件管理器支持（HyperOS 自带实测支持；第三方 FM 不保证，分享面板是通用兜底）。
 - 单 PC 场景；UI 不暴露多设备管理。
 
@@ -139,3 +142,4 @@ RECEIVE_BOOT_COMPLETED
 - 2026-11-05 v1.2.0 新增轮询总开关：快捷设置磁贴 `SyncTileService` + App 内按钮；关闭时全停（不轮询 / 无常驻通知 / 开机与覆盖安装不自启 / 分享不复活），配对自动打开。
 - 2026-11-06 v1.3.0 协议 v2：接收 D 帧解压（zstd）+ 发送端逐块压缩（白名单跳过已压格式）；writerLoop 文件级流水线窗口（SEND_WINDOW=4，等 F 不再逐文件阻塞）；引入唯一三方依赖 `zstd-jni`（AAR 内置各 ABI .so）。
 - 2026-11-06 v1.4.0 批量事件聚合（协议 v2.1 `G` 帧）：一次发送 = 一个事件。接收侧 `Batch` 按批聚合进度/结果；常驻通知批完成文案（文件夹/多项目/失败计数）；发送侧 `BatchStart` 划界 + `G` 帧出站（多文件分享一条通知）、断线批保序重排；zstd 解压与既有行为不变。真机验证：55MB/150MB 文件夹、多文件批、同文件连发均一条事件无闪烁；手机→PC 3 文件批 ×2 → 2 条通知（旧为 6 条）、sha 全对、剪贴板一次写入。
+- 2026-11-28 v1.5.0 发现改造（协议 v2.3 §2/§4）：断线后先单播探测记住的地址，再尝试广播。监听局域网变化并触发重连，`paired.json` 新增 `ips`（兼容旧 `last_ip`），配对页显示记住的地址。

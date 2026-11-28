@@ -17,10 +17,14 @@ object Store {
         val name: String,
         val fingerprint: String, // 64 hex = SHA-256(证书 DER)
         val pairedAt: String,
-        var lastIp: String,
+        var ips: List<String>, // 地址记忆：最近优先，≤ MAX_IPS；单播探测的候选（协议 §2/§4）
         var lastSeen: String,
-    )
+    ) {
+        /** 最近一次连接所用地址（协议 §4 `last_ip`）。 */
+        val lastIp: String get() = ips.firstOrNull() ?: ""
+    }
 
+    private const val MAX_IPS = 8
     private val lock = Any()
     private var devices: MutableList<Device> = mutableListOf()
     private var loaded = false
@@ -38,7 +42,7 @@ object Store {
                             name = o.optString("name", "pc"),
                             fingerprint = o.optString("fingerprint"),
                             pairedAt = o.optString("paired_at", ""),
-                            lastIp = o.optString("last_ip", ""),
+                            ips = parseIps(o),
                             lastSeen = o.optString("last_seen", ""),
                         )
                     }.toMutableList()
@@ -57,6 +61,7 @@ object Store {
                         .put("name", it.name)
                         .put("fingerprint", it.fingerprint)
                         .put("paired_at", it.pairedAt)
+                        .put("ips", JSONArray(it.ips))
                         .put("last_ip", it.lastIp)
                         .put("last_seen", it.lastSeen)
                 )
@@ -67,13 +72,15 @@ object Store {
 
     fun add(ctx: Context, name: String, fingerprint: String, ip: String) {
         synchronized(lock) {
+            // 同指纹重配对 = 更新而非新增；地址记忆沿用
+            val known = devices.find { it.fingerprint == fingerprint }?.ips ?: emptyList()
             devices.removeAll { it.fingerprint == fingerprint }
             devices.add(
                 Device(
                     name = name,
                     fingerprint = fingerprint,
                     pairedAt = OffsetDateTime.now().toString(),
-                    lastIp = ip,
+                    ips = remember(known, ip),
                     lastSeen = OffsetDateTime.now().toString(),
                 )
             )
@@ -94,11 +101,22 @@ object Store {
     fun updateSeen(ctx: Context, fingerprint: String, ip: String) {
         synchronized(lock) {
             devices.find { it.fingerprint == fingerprint }?.let {
-                it.lastIp = ip
+                it.ips = remember(it.ips, ip)
                 it.lastSeen = OffsetDateTime.now().toString()
             }
         }
         runCatching { save(ctx) }
+    }
+
+    /** 地址记忆：新地址置顶，去重，最多 MAX_IPS 条。 */
+    private fun remember(old: List<String>, ip: String): List<String> =
+        (listOf(ip) + old).filter { it.isNotBlank() }.distinct().take(MAX_IPS)
+
+    /** `ips` 数组；旧文件只有 `last_ip` 单地址。 */
+    private fun parseIps(o: JSONObject): List<String> {
+        val arr = o.optJSONArray("ips")
+        val addresses = if (arr == null) emptyList() else List(arr.length()) { arr.optString(it) }
+        return remember(addresses, o.optString("last_ip", ""))
     }
 
     // ---- 指纹 ----
